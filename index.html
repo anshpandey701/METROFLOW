@@ -1,0 +1,1104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="theme-color" content="#0F766E" />
+<meta name="description" content="Metroflow helps Aqua Line riders share recent coach crowding reports and explore stations, schedules and routes." />
+<title>Metroflow — Aqua Line</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+  tailwind.config = {
+    theme: {
+      extend: {
+        colors: { primary: '#0F766E', secondary: '#0D9488' },
+        borderRadius: { button: '8px' }
+      }
+    }
+  }
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet">
+<link href="https://cdn.jsdelivr.net/npm/remixicon@3.5.0/fonts/remixicon.css" rel="stylesheet">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script type="module">
+  // ============================================================
+  // FIREBASE SETUP — replace firebaseConfig below with your own
+  // project's config from the Firebase console (Project settings
+  // → General → Your apps → SDK setup and configuration).
+  // ============================================================
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+  import {
+    getFirestore, addDoc, collection,
+    onSnapshot, query, where, serverTimestamp
+  } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+  import {
+    initializeAppCheck, ReCaptchaV3Provider
+  } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app-check.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyArHwMlWHlcc2pj32yeEguvFVGXLoguC-4",
+    authDomain: "metroflow-c6dbb.firebaseapp.com",
+    projectId: "metroflow-c6dbb",
+    storageBucket: "metroflow-c6dbb.firebasestorage.app",
+    messagingSenderId: "418282188121",
+    appId: "1:418282188121:web:7d80b246341038d85bb048"
+  };
+
+  const isConfigured = firebaseConfig.apiKey !== "YOUR_API_KEY";
+  let db = null;
+
+  if (isConfigured) {
+    try {
+    const app = initializeApp(firebaseConfig);
+
+    // App Check — proves requests are coming from this real website,
+    // not a script hitting Firestore directly. reCAPTCHA v3 runs
+    // invisibly in the background (no puzzles for users).
+    initializeAppCheck(app, {
+      provider: new ReCaptchaV3Provider('6Lc1fYctAAAAAMsL75WS7ubn6RKiSkn4Wd3liG75'),
+      isTokenAutoRefreshEnabled: true
+    });
+
+    db = getFirestore(app);
+    } catch (error) {
+      console.error('Firebase initialization failed:', error);
+    }
+  }
+
+  const CROWD_WINDOW_MS = 15 * 60 * 1000; // only reports from the last 15 min count toward live status
+
+  // Live crowd-state listener for one station — aggregates EVERY
+  // report from EVERY rider in the last 15 minutes per coach.
+  // Each report's vote is weighted by freshness (linear decay from
+  // 1.0 at 0 min old down to 0 at 15 min old), so a coach with a few
+  // very fresh reports can outrank one with more but staler reports.
+  // Re-subscribes every 2 min so the time window slides forward.
+  function subscribeToStation(stationIndex, callback){
+    if (!db) return () => {};
+    let innerUnsub = null;
+    let cancelled = false;
+
+    function attach(){
+      if (cancelled) return;
+      if (innerUnsub) innerUnsub();
+      const windowStart = new Date(Date.now() - CROWD_WINDOW_MS);
+      const q = query(
+        collection(db, "coachReports", String(stationIndex), "entries"),
+        where("createdAt", ">=", windowStart)
+      );
+      innerUnsub = onSnapshot(q, (snap) => {
+        const buckets = {}; // coachIndex -> { level: weightedVotes }
+        const rawCounts = {}; // coachIndex -> raw report count (for confidence display)
+        const freshestMs = {}; // coachIndex -> ms since the newest report for that coach
+        const now = Date.now();
+        snap.forEach(d => {
+          const data = d.data();
+          const ci = data.coachIndex;
+          const createdMs = data.createdAt && data.createdAt.toMillis ? data.createdAt.toMillis() : now;
+          const ageMs = Math.max(0, now - createdMs);
+          const weight = Math.max(0, 1 - (ageMs / CROWD_WINDOW_MS)); // 1.0 fresh -> 0 at 15 min
+          if (!buckets[ci]) buckets[ci] = {};
+          buckets[ci][data.level] = (buckets[ci][data.level] || 0) + weight;
+          rawCounts[ci] = (rawCounts[ci] || 0) + 1;
+          freshestMs[ci] = freshestMs[ci] === undefined ? ageMs : Math.min(freshestMs[ci], ageMs);
+        });
+        const state = {};
+        Object.keys(buckets).forEach(ci => {
+          const weighted = buckets[ci];
+          let bestLevel = null, bestWeight = -1;
+          Object.keys(weighted).forEach(lvl => {
+            if (weighted[lvl] > bestWeight){ bestWeight = weighted[lvl]; bestLevel = lvl; }
+          });
+          state[ci] = {
+            level: bestLevel,
+            reportCount: rawCounts[ci] || 0,
+            weightedScore: bestWeight,
+            freshestAgeSec: Math.round((freshestMs[ci] || 0) / 1000)
+          };
+        });
+        callback(state);
+      });
+    }
+    attach();
+    const slideInterval = setInterval(attach, 2 * 60 * 1000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(slideInterval);
+      if (innerUnsub) innerUnsub();
+    };
+  }
+
+  // Live "reports submitted today" counter across all users.
+  function subscribeReportsToday(callback){
+    if (!db) return () => {};
+    const startOfToday = new Date();
+    startOfToday.setHours(0,0,0,0);
+    const q = query(collection(db, "reportLog"), where("createdAt", ">=", startOfToday));
+    return onSnapshot(q, (snap) => callback(snap.size));
+  }
+
+  // Every report is its own immutable entry — never overwritten —
+  // so multiple riders' reports for the same coach all count.
+  // reporterId is a random ID generated once and stored in this
+  // browser (see getAnonId() below) — no login, no signup, nothing
+  // the user sees. It just lets you later spot one browser posting
+  // a suspicious number of reports, without asking anyone to sign in.
+  async function submitReport(stationIndex, coachIndex, level, verified, reporterId){
+    if (!db) return false;
+    await addDoc(collection(db, "coachReports", String(stationIndex), "entries"), {
+      coachIndex, level, verified, reporterId: reporterId || "unknown", createdAt: serverTimestamp()
+    });
+    await addDoc(collection(db, "reportLog"), {
+      stationIndex, coachIndex, level, verified, reporterId: reporterId || "unknown", createdAt: serverTimestamp()
+    });
+    return true;
+  }
+
+  window.MetroflowDB = { isConfigured, subscribeToStation, subscribeReportsToday, submitReport };
+  window.dispatchEvent(new Event("metroflow-db-ready"));
+</script>
+<style>
+  body{ font-family:'DM Sans', sans-serif; letter-spacing:-0.01em; }
+  .logo-font{ font-family:'Manrope', sans-serif; font-weight:800; letter-spacing:-0.045em; }
+  .coach{ transition: all .2s ease; box-shadow:0 4px 6px -1px rgba(0,0,0,0.1), 0 2px 4px -1px rgba(0,0,0,0.06); }
+  .coach:hover{ transform: translateY(-4px); box-shadow:0 10px 15px -3px rgba(0,0,0,0.1), 0 4px 6px -2px rgba(0,0,0,0.05); }
+  .coach:active{ transform: translateY(-1px) scale(0.98); }
+  .pulse{ animation: pulse 2s infinite; }
+  @keyframes pulse{ 0%{transform:scale(1);} 50%{transform:scale(1.06);} 100%{transform:scale(1);} }
+  .fade-in{ animation: fadeIn .4s ease-out; }
+  @keyframes fadeIn{ from{opacity:0;} to{opacity:1;} }
+  .station-item{ transition: all .2s ease; }
+  .train-marker{ transition: left 1s linear; }
+  .route-train-marker{ transition: left 1s linear; }
+  .day-toggle{ transition: all .15s ease; }
+  .nav-link{ position:relative; }
+  .nav-link::after{ content:''; position:absolute; width:0; height:2px; bottom:-4px; left:0; background:linear-gradient(90deg,#0F766E,#14B8A6); transition:width .3s ease; }
+  .nav-link:hover::after{ width:100%; }
+  html{scroll-behavior:smooth;}
+  body{background:#f5f8f8;}
+  .bg-primary{background-color:#0f766e!important;}
+  .text-primary{color:#0f766e!important;}
+  .border-primary{border-color:#0f766e!important;}
+  .shadow-blue-500\/20{--tw-shadow-color:rgba(15,118,110,.18);}
+  .coach{border:1px solid rgba(15,118,110,.08);}
+  .coach:focus-visible{outline:3px solid rgba(20,184,166,.6);outline-offset:3px;}
+  ::selection{background:rgba(20,184,166,.22);}
+  button,a,select{ -webkit-tap-highlight-color:transparent; }
+  :focus-visible{ outline:3px solid rgba(20,184,166,.55); outline-offset:3px; }
+  @media (prefers-reduced-motion: reduce){ *,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;} }
+</style>
+</head>
+<body class="bg-gray-50 min-h-screen">
+<a href="#main-content" class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[100] focus:bg-white focus:px-4 focus:py-2 focus:rounded-lg focus:shadow">Skip to content</a>
+
+<header class="bg-white shadow-sm sticky top-0 z-30">
+  <div class="container mx-auto px-4">
+    <div class="flex items-center justify-between h-16">
+      <div class="flex items-center">
+        <div class="w-10 h-10 flex items-center justify-center mr-2">
+          <i class="ri-train-line ri-2x text-primary"></i>
+        </div>
+        <span class="text-2xl logo-font text-primary">Metroflow</span>
+        <span class="ml-3 text-xs font-medium text-secondary bg-green-50 border border-green-200 px-2.5 py-1 rounded-full">Aqua Line</span>
+        <nav class="ml-8 hidden md:flex space-x-8">
+          <a href="#" class="nav-link text-gray-900 font-medium" data-tab="live">Live Status</a>
+          <a href="#" class="nav-link text-gray-500 hover:text-gray-900" data-tab="schedule">Schedule</a>
+          <a href="#" class="nav-link text-gray-500 hover:text-gray-900" data-tab="routes">Routes</a>
+        </nav>
+      </div>
+      <div class="flex items-center space-x-4">
+        <div id="clock" class="text-gray-600 text-sm hidden sm:block">--:--:--</div>
+        <div class="flex items-center space-x-2 bg-gray-50 px-3 py-1.5 rounded-full border border-gray-200">
+          <span class="inline-block w-2.5 h-2.5 bg-amber-400 rounded-full"></span>
+          <span class="text-sm text-gray-600">Illustrative service data</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div id="firebaseBanner" class="hidden bg-amber-50 border-b border-amber-200 text-amber-800 text-sm text-center py-2 px-4">
+  ⚠️ Firebase isn't configured yet — reports are demo-only and won't sync between users. Add your Firebase config in the code, then this banner disappears.
+</div>
+<div class="bg-teal-50 border-b border-teal-100 text-teal-900 text-xs sm:text-sm text-center py-2 px-4">
+  Crowd status is based on rider submissions. Train position is illustrative; check NMRC channels for official service updates.
+</div>
+
+<main id="main-content" class="container mx-auto px-4 py-8">
+
+  <!-- Hero -->
+  <div class="text-center max-w-2xl mx-auto mb-8">
+    <div id="heroLivePill" class="inline-flex items-center gap-2 bg-green-50 border border-green-200 text-secondary text-xs font-medium px-3 py-1.5 rounded-full mb-5">
+      <span id="heroLiveDot" class="w-2 h-2 rounded-full bg-green-500 animate-pulse"></span>
+      <span id="heroLiveStat">Checking rider-report connection…</span>
+    </div>
+    <h1 class="text-3xl sm:text-4xl font-bold text-gray-900 leading-tight mb-6">
+      Know which coach to board — <span class="text-primary">before the train arrives</span>
+    </h1>
+
+    <!-- Best coach right now -->
+    <div id="bestCoachBanner" class="bg-white border border-gray-200 rounded-2xl px-6 py-5 mb-6 shadow-sm inline-block min-w-[280px]">
+      <p class="text-gray-600 text-sm">Waiting for recent rider reports…</p>
+    </div>
+
+    <div class="flex items-center justify-center gap-3 flex-wrap">
+      <button id="checkCrowdBtn" class="inline-flex items-center gap-2 bg-white border-2 border-gray-200 hover:border-primary text-gray-800 font-medium text-base px-6 py-3 rounded-button transition-all duration-200">
+        <i class="ri-eye-line ri-lg"></i>
+        Check Crowd
+      </button>
+      <button id="heroReportBtn" class="inline-flex items-center gap-2 bg-primary hover:bg-blue-600 text-white font-medium text-base px-6 py-3 rounded-button shadow-lg shadow-blue-500/20 transition-all duration-200 hover:shadow-xl hover:-translate-y-0.5">
+        <i class="ri-add-line ri-lg"></i>
+        Report Crowd
+      </button>
+    </div>
+  </div>
+
+  <!-- Tab nav (mobile-visible version of the header nav) -->
+  <div class="flex md:hidden items-center justify-center gap-6 mb-6 text-sm border-b border-gray-200 pb-3">
+    <button class="nav-link-mobile text-gray-900 font-medium" data-tab="live">Live Status</button>
+    <button class="nav-link-mobile text-gray-500" data-tab="schedule">Schedule</button>
+    <button class="nav-link-mobile text-gray-500" data-tab="routes">Routes</button>
+  </div>
+
+  <div id="tabLive" class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+
+    <!-- Left: main panel -->
+    <div class="lg:col-span-2">
+      <div class="bg-white rounded-lg shadow-lg p-6 mb-8 transition-all duration-300 hover:shadow-xl">
+        <div class="flex items-center justify-between mb-6 flex-wrap gap-3">
+          <div class="relative w-full sm:w-64">
+            <select id="stationSelect" class="w-full bg-white border border-gray-300 rounded-button px-4 py-2 appearance-none pr-8 hover:border-primary focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all duration-300"></select>
+            <i class="ri-arrow-down-s-line absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none"></i>
+          </div>
+          <button id="locateBtn" class="flex items-center gap-1.5 text-sm text-primary border border-primary/30 bg-blue-50 hover:bg-blue-100 px-3 py-2 rounded-button transition-colors">
+            <i class="ri-map-pin-line"></i><span id="locateBtnText">Use my location</span>
+          </button>
+          <div class="text-sm text-gray-600" id="etaText">Next train · 3 min</div>
+        </div>
+        <p class="text-xs text-gray-500 -mt-4 mb-6" id="geoStatus" role="status" aria-live="polite"></p>
+
+        <!-- Route map with live-ish train marker -->
+        <div class="relative h-40 mb-8 rounded-lg bg-gradient-to-r from-blue-50 via-white to-green-50 border border-gray-100 overflow-hidden">
+          <div class="absolute left-6 right-6 top-1/2 -translate-y-1/2 h-1 bg-gray-200 rounded-full"></div>
+          <div id="stationDots" class="absolute left-6 right-6 top-1/2 -translate-y-1/2 flex justify-between"></div>
+          <div id="trainMarker" class="train-marker absolute top-1/2" style="left:0%;">
+            <div class="relative -translate-x-1/2 -translate-y-1/2">
+              <div class="w-11 h-11 bg-primary rounded-full flex items-center justify-center shadow-lg pulse">
+                <i class="ri-train-line text-white text-lg"></i>
+              </div>
+              <div class="absolute top-12 left-1/2 -translate-x-1/2 bg-white/90 backdrop-blur border border-gray-200 rounded-lg px-3 py-1.5 whitespace-nowrap shadow-sm">
+                <p class="text-xs text-gray-500">Currently at</p>
+                <p class="text-sm font-medium text-gray-900" id="currentStation">—</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-between mb-4">
+          <h2 class="text-lg font-medium text-gray-900">Coach crowding — tap to report</h2>
+          <div class="flex items-center gap-3 text-xs text-gray-500">
+            <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-green-500 inline-block"></span>Low</span>
+            <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-yellow-500 inline-block"></span>Moderate</span>
+            <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-red-500 inline-block"></span>Packed</span>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-4" id="coachGrid"></div>
+      </div>
+
+      <div class="bg-white rounded-lg shadow p-6">
+        <h2 class="text-xl font-medium text-gray-900 mb-2">Illustrative timetable</h2>
+        <p class="text-xs text-amber-700 mb-4">Sample timings for interface demonstration only. Verify current timings with NMRC before travelling.</p>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div class="p-4 bg-gray-50 rounded-lg">
+            <p class="text-sm text-gray-600">First train</p>
+            <p class="text-xl font-bold text-gray-900">05:30</p>
+          </div>
+          <div class="p-4 bg-gray-50 rounded-lg">
+            <p class="text-sm text-gray-600">Last train</p>
+            <p class="text-xl font-bold text-gray-900">22:40</p>
+          </div>
+          <div class="p-4 bg-gray-50 rounded-lg">
+            <p class="text-sm text-gray-600">Peak frequency</p>
+            <p class="text-xl font-bold text-gray-900">~6 min</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right: sidebar -->
+    <div class="lg:col-span-1">
+      <div class="bg-white rounded-lg shadow-lg p-6 mb-8 transition-all duration-300 hover:shadow-xl">
+        <h2 class="text-xl font-medium text-gray-900 mb-4">Rider-report statistics</h2>
+        <div class="space-y-4">
+          <div>
+            <p class="text-sm text-gray-600">Reports today <span class="text-xs text-gray-400">(shared when connected)</span></p>
+            <p class="text-2xl font-bold text-primary" id="reportCount">0</p>
+          </div>
+          <div>
+            <p class="text-sm text-gray-600">Least crowded coach</p>
+            <p class="text-lg font-medium text-secondary" id="bestCoach">—</p>
+          </div>
+          <div>
+            <p class="text-sm text-gray-600">Your reports</p>
+            <p class="text-2xl font-bold text-gray-900" id="userReportCount">0</p>
+          </div>
+          <div>
+            <p class="text-sm text-gray-600">GPS-verified reports <span class="text-xs text-gray-400">(this session)</span></p>
+            <p class="text-lg font-medium text-gray-900" id="verifiedCount">0</p>
+          </div>
+          <div class="text-sm text-gray-500 flex items-center space-x-2 pt-2 border-t border-gray-100">
+            <i class="ri-time-line"></i>
+            <span>Last updated: <span id="lastUpdated" class="text-primary font-medium">—</span></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="bg-white rounded-lg shadow p-6">
+        <h2 class="text-xl font-medium text-gray-900 mb-4">Next stations</h2>
+        <div class="space-y-2" id="nextStations"></div>
+      </div>
+    </div>
+  </div><!-- /tabLive -->
+
+  <!-- Full Schedule page -->
+  <section id="schedule" class="hidden mt-4 scroll-mt-24">
+    <div class="flex items-center justify-between mb-6 flex-wrap gap-3">
+      <h2 class="text-2xl font-bold text-gray-900">Aqua Line schedule</h2>
+      <div class="flex items-center gap-2 text-sm">
+        <button class="day-toggle px-4 py-1.5 rounded-full bg-primary text-white" data-day="weekday">Weekday</button>
+        <button class="day-toggle px-4 py-1.5 rounded-full bg-gray-100 text-gray-600" data-day="weekend">Weekend</button>
+      </div>
+    </div>
+    <div class="bg-white rounded-lg shadow-lg overflow-hidden">
+      <table class="w-full text-sm">
+        <thead>
+          <tr class="bg-gray-50 text-gray-500 text-left border-b border-gray-100">
+            <th class="px-6 py-3 font-medium">Station</th>
+            <th class="px-6 py-3 font-medium">First train</th>
+            <th class="px-6 py-3 font-medium">Last train</th>
+            <th class="px-6 py-3 font-medium">Peak frequency</th>
+            <th class="px-6 py-3 font-medium">Off-peak frequency</th>
+          </tr>
+        </thead>
+        <tbody id="scheduleTable"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Full Route section -->
+  <section id="routes" class="hidden mt-4 mb-4 scroll-mt-24">
+    <h2 class="text-2xl font-bold text-gray-900 mb-6">Route map</h2>
+
+    <div class="bg-white rounded-lg shadow-lg p-4 sm:p-6 mb-6">
+      <div id="leafletMap" class="w-full rounded-lg" style="height:340px; z-index:0;"></div>
+      <p class="text-xs text-gray-400 mt-3">Station map is illustrative and some intermediate coordinates are approximate. No live NMRC vehicle feed is connected.</p>
+    </div>
+
+    <div class="bg-white rounded-lg shadow-lg p-6 sm:p-10">
+      <div class="relative">
+        <!-- track -->
+        <div class="absolute left-0 right-0 top-6 h-1.5 bg-gradient-to-r from-primary to-secondary rounded-full"></div>
+        <div id="routeTrainMarker" class="route-train-marker absolute top-6" style="left:0%;">
+          <div class="w-9 h-9 -translate-x-1/2 -translate-y-1/2 bg-primary rounded-full flex items-center justify-center shadow-lg pulse border-4 border-white">
+            <i class="ri-train-line text-white text-sm"></i>
+          </div>
+        </div>
+        <div class="flex justify-between relative" id="routeStations"></div>
+      </div>
+      <div class="mt-10 flex items-center gap-4 text-sm text-gray-500 border-t border-gray-100 pt-4">
+        <span class="flex items-center gap-2"><span class="w-3 h-3 rounded-full bg-primary inline-block"></span>Train's current position</span>
+        <span id="routeCaption">Aqua Line · {n} stations · Sector 51 ↔ Depot</span>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="bg-gray-900 text-white py-12 mt-8">
+  <div class="container mx-auto px-4">
+    <div class="grid grid-cols-1 md:grid-cols-4 gap-8">
+      <div>
+        <h3 class="text-lg font-medium mb-4">Help &amp; support</h3>
+        <ul class="space-y-2 text-gray-400 text-sm">
+          <li><a href="#" class="hover:text-white">Contact us</a></li>
+          <li><a href="#" class="hover:text-white">FAQs</a></li>
+          <li><a href="#" class="hover:text-white">Lost &amp; found</a></li>
+        </ul>
+      </div>
+      <div>
+        <h3 class="text-lg font-medium mb-4">Emergency</h3>
+        <ul class="space-y-2 text-gray-400 text-sm">
+          <li><a href="#" class="hover:text-white">Emergency contact</a></li>
+          <li><a href="#" class="hover:text-white">Safety guidelines</a></li>
+          <li><a href="#" class="hover:text-white">Report an issue</a></li>
+        </ul>
+      </div>
+      <div>
+        <h3 class="text-lg font-medium mb-4">Legal</h3>
+        <ul class="space-y-2 text-gray-400 text-sm">
+          <li><a href="#" class="hover:text-white">Terms of service</a></li>
+          <li><a href="#" class="hover:text-white">Privacy policy</a></li>
+        </ul>
+      </div>
+      <div>
+        <h3 class="text-lg font-medium mb-4">Metroflow</h3>
+        <p class="text-gray-400 text-sm">Crowd-sourced coach crowding for the Aqua Line. Rider reports are shown separately from illustrative route and schedule information.</p>
+      </div>
+    </div>
+  </div>
+</footer>
+
+<!-- Report modal -->
+<div id="modalBackdrop" class="fixed inset-0 bg-black/50 hidden items-center justify-center z-50 px-4" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div class="bg-white rounded-lg p-6 max-w-sm w-full fade-in">
+    <h3 id="modalTitle" class="text-xl font-medium text-gray-900 mb-1">Coach <span id="modalCoachNum"></span></h3>
+    <p class="text-sm text-gray-600 mb-1">How crowded is it right now?</p>
+    <p class="text-xs mb-4 flex items-center gap-1" id="modalGeoTag"></p>
+    <div class="grid grid-cols-3 gap-3">
+      <button class="choice p-4 rounded-lg border-2 border-gray-200 hover:border-green-500 text-center" data-lvl="low">
+        <div class="text-2xl mb-1">🟢</div><div class="text-sm font-medium text-gray-700">Low</div>
+      </button>
+      <button class="choice p-4 rounded-lg border-2 border-gray-200 hover:border-yellow-500 text-center" data-lvl="mod">
+        <div class="text-2xl mb-1">🟡</div><div class="text-sm font-medium text-gray-700">Moderate</div>
+      </button>
+      <button class="choice p-4 rounded-lg border-2 border-gray-200 hover:border-red-500 text-center" data-lvl="high">
+        <div class="text-2xl mb-1">🔴</div><div class="text-sm font-medium text-gray-700">Packed</div>
+      </button>
+    </div>
+    <button id="modalCancel" class="w-full mt-4 text-gray-500 text-sm py-2 hover:text-gray-700">Cancel</button>
+  </div>
+</div>
+
+<div id="toast" class="fixed bottom-6 left-1/2 -translate-x-1/2 bg-primary text-white font-medium text-sm px-5 py-3 rounded-full shadow-lg opacity-0 pointer-events-none transition-all duration-300 z-50"></div>
+
+<script>
+  // ---- Data (mock/in-memory — Firebase wiring goes here later) ----
+  // Full Aqua Line — all 21 stations, Sector 51 to Depot. Coordinates for
+  // Sector 51/50/76/101, NSEZ, Sector 137/142/143/144, Pari Chowk, Alpha 1,
+  // Delta 1, GNIDA Office, and Depot are real published coordinates
+  // (NMRC/Wikipedia). Sector 81, 83, 145-148, and Knowledge Park II have no
+  // published lat/lng, so their positions are interpolated along the line
+  // between their known neighbors — good enough to place them roughly in
+  // the right spot on the mini-map, not survey-accurate.
+  const stations = [
+    { name: "Sector 51",       eta: "2 min",  lat: 28.5857, lng: 77.3753 },
+    { name: "Sector 50",       eta: "4 min",  lat: 28.5745, lng: 77.3772 },
+    { name: "Sector 76",       eta: "6 min",  lat: 28.5653, lng: 77.3797 },
+    { name: "Sector 101",      eta: "8 min",  lat: 28.5564, lng: 77.3848 },
+    { name: "Sector 81",       eta: "10 min", lat: 28.5444, lng: 77.3898 },
+    { name: "NSEZ",            eta: "12 min", lat: 28.5323, lng: 77.3948 },
+    { name: "Sector 83",       eta: "14 min", lat: 28.5216, lng: 77.3991 },
+    { name: "Sector 137",      eta: "16 min", lat: 28.5109, lng: 77.4035 },
+    { name: "Sector 142",      eta: "18 min", lat: 28.4991, lng: 77.4126 },
+    { name: "Sector 143",      eta: "20 min", lat: 28.4945, lng: 77.4222 },
+    { name: "Sector 144",      eta: "22 min", lat: 28.4865, lng: 77.4329 },
+    { name: "Sector 145",      eta: "24 min", lat: 28.4832, lng: 77.4463 },
+    { name: "Sector 146",      eta: "26 min", lat: 28.4799, lng: 77.4597 },
+    { name: "Sector 147",      eta: "28 min", lat: 28.4766, lng: 77.4732 },
+    { name: "Sector 148",      eta: "30 min", lat: 28.4733, lng: 77.4866 },
+    { name: "Knowledge Park II", eta: "32 min", lat: 28.4700, lng: 77.5000 },
+    { name: "Pari Chowk",      eta: "34 min", lat: 28.4633, lng: 77.5082 },
+    { name: "Alpha 1",         eta: "36 min", lat: 28.4709, lng: 77.5126 },
+    { name: "Delta 1",         eta: "38 min", lat: 28.4784, lng: 77.5257 },
+    { name: "GNIDA Office",    eta: "41 min", lat: 28.4846, lng: 77.5365 },
+    { name: "Depot",           eta: "44 min", lat: 28.4890, lng: 77.5440 }
+  ];
+  const levels = ["low","mod","high"];
+  const styles = {
+    low:  { bg:"bg-green-100",  text:"text-green-600",  label:"Low" },
+    mod:  { bg:"bg-yellow-100", text:"text-yellow-600",  label:"Moderate" },
+    high: { bg:"bg-red-100",    text:"text-red-600",     label:"Packed" },
+    unreported: { bg:"bg-gray-50", text:"text-gray-400", label:"Report" }
+  };
+  let coachState = Array(8).fill('unreported');
+  let coachCounts = [0,0,0,0,0,0,0,0];
+  let coachWeighted = [0,0,0,0,0,0,0,0];
+  let lastCoachUpdateTime = Date.now();
+  let reportCount = 0, userReports = 0, currentStationIdx = 0, activeSelect = 0;
+  let verifiedReports = 0;
+  let userLocation = null; // {lat, lng}
+  const VERIFY_RADIUS_M = 400; // treat within 400m of a station as "at the platform"
+
+  function haversineMeters(lat1, lng1, lat2, lng2){
+    const R = 6371000;
+    const toRad = d => d * Math.PI / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
+    const a = Math.sin(dLat/2)**2 + Math.cos(toRad(lat1))*Math.cos(toRad(lat2))*Math.sin(dLng/2)**2;
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+  }
+
+  function nearestStation(lat, lng){
+    let best = null, bestDist = Infinity;
+    stations.forEach((s,i)=>{
+      const d = haversineMeters(lat, lng, s.lat, s.lng);
+      if (d < bestDist){ bestDist = d; best = i; }
+    });
+    return { index: best, distance: bestDist };
+  }
+
+  // Per-station schedule data
+  const schedule = {
+    weekday: [
+      { name:"Sector 51",  first:"05:30", last:"22:40", peak:"6 min",  offpeak:"12 min" },
+      { name:"Sector 50",  first:"05:34", last:"22:44", peak:"6 min",  offpeak:"12 min" },
+      { name:"Sector 76",  first:"05:36", last:"22:46", peak:"6 min",  offpeak:"12 min" },
+      { name:"Sector 101",  first:"05:38", last:"22:48", peak:"6 min",  offpeak:"12 min" },
+      { name:"Sector 81",  first:"05:40", last:"22:50", peak:"6 min",  offpeak:"12 min" },
+      { name:"NSEZ",  first:"05:42", last:"22:52", peak:"6 min",  offpeak:"12 min" },
+      { name:"Sector 83",  first:"05:44", last:"22:54", peak:"6 min",  offpeak:"12 min" },
+      { name:"Sector 137",  first:"05:46", last:"22:56", peak:"6 min",  offpeak:"12 min" },
+      { name:"Sector 142",  first:"05:48", last:"22:58", peak:"6 min",  offpeak:"12 min" },
+      { name:"Sector 143",  first:"05:50", last:"23:00", peak:"6 min",  offpeak:"12 min" },
+      { name:"Sector 144",  first:"05:52", last:"23:02", peak:"6 min",  offpeak:"12 min" },
+      { name:"Sector 145",  first:"05:54", last:"23:04", peak:"6 min",  offpeak:"12 min" },
+      { name:"Sector 146",  first:"05:56", last:"23:06", peak:"6 min",  offpeak:"12 min" },
+      { name:"Sector 147",  first:"05:58", last:"23:08", peak:"6 min",  offpeak:"12 min" },
+      { name:"Sector 148",  first:"06:00", last:"23:10", peak:"6 min",  offpeak:"12 min" },
+      { name:"Knowledge Park II",  first:"06:02", last:"23:12", peak:"6 min",  offpeak:"12 min" },
+      { name:"Pari Chowk",  first:"06:04", last:"23:14", peak:"6 min",  offpeak:"12 min" },
+      { name:"Alpha 1",  first:"06:06", last:"23:16", peak:"6 min",  offpeak:"12 min" },
+      { name:"Delta 1",  first:"06:08", last:"23:18", peak:"6 min",  offpeak:"12 min" },
+      { name:"GNIDA Office",  first:"06:11", last:"23:21", peak:"6 min",  offpeak:"12 min" },
+      { name:"Depot",  first:"06:14", last:"23:24", peak:"6 min",  offpeak:"12 min" }
+    ],
+    weekend: [
+      { name:"Sector 51",  first:"06:00", last:"22:10", peak:"9 min",  offpeak:"15 min" },
+      { name:"Sector 50",  first:"06:04", last:"22:14", peak:"9 min",  offpeak:"15 min" },
+      { name:"Sector 76",  first:"06:06", last:"22:16", peak:"9 min",  offpeak:"15 min" },
+      { name:"Sector 101",  first:"06:08", last:"22:18", peak:"9 min",  offpeak:"15 min" },
+      { name:"Sector 81",  first:"06:10", last:"22:20", peak:"9 min",  offpeak:"15 min" },
+      { name:"NSEZ",  first:"06:12", last:"22:22", peak:"9 min",  offpeak:"15 min" },
+      { name:"Sector 83",  first:"06:14", last:"22:24", peak:"9 min",  offpeak:"15 min" },
+      { name:"Sector 137",  first:"06:16", last:"22:26", peak:"9 min",  offpeak:"15 min" },
+      { name:"Sector 142",  first:"06:18", last:"22:28", peak:"9 min",  offpeak:"15 min" },
+      { name:"Sector 143",  first:"06:20", last:"22:30", peak:"9 min",  offpeak:"15 min" },
+      { name:"Sector 144",  first:"06:22", last:"22:32", peak:"9 min",  offpeak:"15 min" },
+      { name:"Sector 145",  first:"06:24", last:"22:34", peak:"9 min",  offpeak:"15 min" },
+      { name:"Sector 146",  first:"06:26", last:"22:36", peak:"9 min",  offpeak:"15 min" },
+      { name:"Sector 147",  first:"06:28", last:"22:38", peak:"9 min",  offpeak:"15 min" },
+      { name:"Sector 148",  first:"06:30", last:"22:40", peak:"9 min",  offpeak:"15 min" },
+      { name:"Knowledge Park II",  first:"06:32", last:"22:42", peak:"9 min",  offpeak:"15 min" },
+      { name:"Pari Chowk",  first:"06:34", last:"22:44", peak:"9 min",  offpeak:"15 min" },
+      { name:"Alpha 1",  first:"06:36", last:"22:46", peak:"9 min",  offpeak:"15 min" },
+      { name:"Delta 1",  first:"06:38", last:"22:48", peak:"9 min",  offpeak:"15 min" },
+      { name:"GNIDA Office",  first:"06:41", last:"22:51", peak:"9 min",  offpeak:"15 min" },
+      { name:"Depot",  first:"06:44", last:"22:54", peak:"9 min",  offpeak:"15 min" }
+    ]
+  };
+
+  // Populate station select
+  const stationSelect = document.getElementById('stationSelect');
+  stationSelect.innerHTML = stations.map((s,i)=>`<option value="${i}">${s.name} — towards Depot</option>`).join('');
+  const routeCaption = document.getElementById('routeCaption');
+  if (routeCaption){
+    routeCaption.textContent = `Aqua Line · ${stations.length} stations · ${stations[0].name} ↔ ${stations[stations.length-1].name}`;
+  }
+  stationSelect.addEventListener('change', (e)=>{
+    activeSelect = parseInt(e.target.value);
+    loadStation(activeSelect);
+  });
+
+  // ---- Geolocation: detect nearest station ----
+  const geoStatus = document.getElementById('geoStatus');
+  const locateBtn = document.getElementById('locateBtn');
+  const locateBtnText = document.getElementById('locateBtnText');
+
+  locateBtn.addEventListener('click', ()=>{
+    if (!navigator.geolocation){
+      geoStatus.textContent = "Location isn't available on this device/browser.";
+      geoStatus.className = "text-xs text-red-500 -mt-4 mb-6";
+      return;
+    }
+    locateBtnText.textContent = "Locating…";
+    locateBtn.disabled = true;
+    navigator.geolocation.getCurrentPosition(
+      (pos)=>{
+        userLocation = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        const { index, distance } = nearestStation(userLocation.lat, userLocation.lng);
+        stationSelect.value = index;
+        activeSelect = index;
+        loadStation(activeSelect);
+
+        // Snap the mini-map's train marker to the station the user is
+        // actually standing at, and stop the fake auto-cycling animation —
+        // once we know a real position, showing the train wandering to
+        // other stations on its own would be misleading.
+        if (autoTrainInterval){ clearInterval(autoTrainInterval); autoTrainInterval = null; }
+        lockedToUser = true;
+        currentStationIdx = index;
+        moveTrain();
+        document.getElementById('currentStation').textContent = `${stations[index].name} · you are here`;
+
+        const km = (distance/1000).toFixed(distance < 1000 ? 0 : 1);
+        if (distance <= VERIFY_RADIUS_M){
+          geoStatus.textContent = `📍 You're at ${stations[index].name} (${Math.round(distance)}m away) — reports from here will be marked GPS-verified.`;
+          geoStatus.className = "text-xs text-secondary -mt-4 mb-6";
+        } else {
+          geoStatus.textContent = `📍 Nearest station: ${stations[index].name} (~${km}${distance<1000?'m':'km'} away) — you're outside verification range.`;
+          geoStatus.className = "text-xs text-gray-500 -mt-4 mb-6";
+        }
+        locateBtnText.textContent = "Use my location";
+        locateBtn.disabled = false;
+      },
+      (err)=>{
+        let msg = "Couldn't get your location.";
+        if (err.code === err.PERMISSION_DENIED) msg = "Location permission denied — enable it in your browser settings to auto-verify reports.";
+        geoStatus.textContent = msg;
+        geoStatus.className = "text-xs text-red-500 -mt-4 mb-6";
+        locateBtnText.textContent = "Use my location";
+        locateBtn.disabled = false;
+      },
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
+  });
+
+  // Station dots on the mini map
+  const stationDots = document.getElementById('stationDots');
+  stationDots.innerHTML = stations.map(()=>`<span class="w-2 h-2 rounded-full bg-gray-300"></span>`).join('');
+
+  // ---- Load a station's live coach state (Firestore if configured, demo data otherwise) ----
+  let unsubStation = null;
+  function loadStation(stationIndex){
+    if (unsubStation) { unsubStation(); unsubStation = null; }
+    if (window.MetroflowDB && window.MetroflowDB.isConfigured){
+      coachState = coachState.map(()=> "unreported");
+      coachCounts = coachCounts.map(()=> 0);
+      coachWeighted = coachWeighted.map(()=> 0);
+      renderCoaches();
+      unsubStation = window.MetroflowDB.subscribeToStation(stationIndex, (state)=>{
+        const newState = [], newCounts = [], newWeighted = [];
+        for (let i=0;i<8;i++){
+          newState[i] = state[i] ? state[i].level : "unreported";
+          newCounts[i] = state[i] ? (state[i].reportCount || 0) : 0;
+          newWeighted[i] = state[i] ? (state[i].weightedScore || 0) : 0;
+        }
+        coachState = newState;
+        coachCounts = newCounts;
+        coachWeighted = newWeighted;
+        lastCoachUpdateTime = Date.now();
+        renderCoaches();
+      });
+    } else {
+      // Demo mode starts empty. Reports made in this browser are shown
+      // locally only and are not synced or counted as shared rider data.
+      coachState = Array(8).fill('unreported');
+      coachCounts = Array(8).fill(0);
+      coachWeighted = Array(8).fill(0);
+      lastCoachUpdateTime = Date.now();
+      renderCoaches();
+    }
+  }
+
+  // Among coaches reported "low", pick the one with the strongest
+  // recency-weighted score — fresher reports count more than reports
+  // about to fall out of the 15-min window, so a coach with a few very
+  // recent "low" reports can beat one with more but staler reports.
+  function findBestCoachIdx(){
+    let bestIdx = -1, bestScore = -1;
+    coachState.forEach((lvl, i) => {
+      if (lvl !== 'low') return;
+      const score = coachWeighted[i] || 0;
+      if (score > bestScore){ bestScore = score; bestIdx = i; }
+    });
+    return bestIdx;
+  }
+
+  // Confidence label from raw report count — how much to trust what's shown,
+  // separate from what it shows.
+  function confidenceLabel(count){
+    if (count <= 0) return null;
+    if (count === 1) return { text: 'Low confidence · 1 report', cls: 'text-gray-500' };
+    if (count <= 3) return { text: `Medium confidence · ${count} reports`, cls: 'text-amber-600' };
+    return { text: `High confidence · ${count} reports`, cls: 'text-secondary' };
+  }
+
+  function renderCoaches(){
+    const grid = document.getElementById('coachGrid');
+    const bestCoachIdx = findBestCoachIdx();
+    grid.innerHTML = coachState.map((lvl,i)=>{
+      const s = styles[lvl];
+      const isBest = i === bestCoachIdx;
+      const conf = confidenceLabel(coachCounts[i] || 0);
+      return `<div class="coach ${s.bg} p-4 rounded-lg text-center cursor-pointer relative ${isBest ? 'ring-2 ring-secondary scale-105 shadow-md' : ''}" data-i="${i}">
+        ${isBest ? '<span class="absolute -top-2 -right-2 bg-secondary text-white text-[10px] font-semibold px-2 py-0.5 rounded-full shadow">Best pick</span>' : ''}
+        <h4 class="font-medium text-gray-900 mb-2">Coach ${i+1}</h4>
+        <p class="text-2xl font-bold ${s.text}">${lvl === 'unreported' ? '＋' : (lvl==='low'?'🟢':lvl==='mod'?'🟡':'🔴')}</p>
+        <p class="text-sm text-gray-600 mt-1">${s.label}</p>
+        ${conf ? `<p class="text-[10px] mt-1 font-medium ${conf.cls}">${conf.text}</p>` : ''}
+      </div>`;
+    }).join('');
+    grid.querySelectorAll('.coach').forEach(el=>{
+      el.addEventListener('click', ()=> openModal(parseInt(el.dataset.i)));
+    });
+    const bestIdx = findBestCoachIdx();
+    document.getElementById('bestCoach').textContent = bestIdx>=0 ? `Coach ${bestIdx+1}` : "—";
+    document.getElementById('reportCount').textContent = reportCount;
+    document.getElementById('userReportCount').textContent = userReports;
+    updateHeroStat();
+    updateBestCoachBanner();
+  }
+
+  function timeAgoText(){
+    const secs = Math.floor((Date.now() - lastCoachUpdateTime)/1000);
+    if (secs < 10) return 'just now';
+    if (secs < 60) return `${secs}s ago`;
+    const mins = Math.floor(secs/60);
+    return `${mins} min ago`;
+  }
+
+  function updateBestCoachBanner(){
+    const banner = document.getElementById('bestCoachBanner');
+    if (!banner) return;
+    const bestIdx = findBestCoachIdx();
+    if (bestIdx >= 0){
+      const count = coachCounts[bestIdx] || 0;
+      const conf = confidenceLabel(count);
+      banner.innerHTML = `
+        <div class="flex items-center gap-3">
+          <span class="text-3xl">🟢</span>
+          <div class="text-left">
+            <p class="text-xs uppercase tracking-wide text-green-700 font-semibold">Lowest reported crowding</p>
+            <p class="text-2xl font-bold text-gray-900">Coach ${bestIdx+1}</p>
+          </div>
+        </div>
+        <p class="text-xs text-gray-500 mt-2">${count} recent report${count===1?'':'s'} · updated ${timeAgoText()}</p>
+        ${conf ? `<p class="text-xs font-medium mt-0.5 ${conf.cls}">${conf.text}</p>` : ''}`;
+    } else {
+      banner.innerHTML = `
+        <p class="text-gray-600 font-medium">No recent crowd reports</p>
+        <p class="text-xs text-gray-400 mt-1">Submit a report to help other riders</p>`;
+    }
+  }
+  setInterval(updateBestCoachBanner, 10000);
+
+  document.getElementById('checkCrowdBtn').addEventListener('click', ()=>{
+    document.getElementById('coachGrid').scrollIntoView({ behavior:'smooth', block:'center' });
+  });
+
+  // ---- Tab switching (Live Status / Schedule / Routes) ----
+  function switchTab(tab){
+    const tabLive = document.getElementById('tabLive');
+    const tabSchedule = document.getElementById('schedule');
+    const tabRoutes = document.getElementById('routes');
+    tabLive.classList.toggle('hidden', tab !== 'live');
+    tabSchedule.classList.toggle('hidden', tab !== 'schedule');
+    tabRoutes.classList.toggle('hidden', tab !== 'routes');
+    document.querySelectorAll('.nav-link').forEach(el=>{
+      const active = el.dataset.tab === tab;
+      el.classList.toggle('text-gray-900', active);
+      el.classList.toggle('font-medium', active);
+      el.classList.toggle('text-gray-500', !active);
+    });
+    document.querySelectorAll('.nav-link-mobile').forEach(el=>{
+      const active = el.dataset.tab === tab;
+      el.classList.toggle('text-gray-900', active);
+      el.classList.toggle('font-medium', active);
+      el.classList.toggle('text-gray-500', !active);
+    });
+    if (tab === 'routes' && leafletMap){
+      setTimeout(()=> leafletMap.invalidateSize(), 150);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+  document.querySelectorAll('.nav-link, .nav-link-mobile').forEach(el=>{
+    el.addEventListener('click', (e)=>{
+      e.preventDefault();
+      switchTab(el.dataset.tab);
+    });
+  });
+
+  function updateHeroStat(){
+    const el = document.getElementById('heroLiveStat');
+    const pill = document.getElementById('heroLivePill');
+    const dot = document.getElementById('heroLiveDot');
+    if (!el) return;
+    const live = !!(window.MetroflowDB && window.MetroflowDB.isConfigured);
+    if (!live){
+      el.textContent = 'Demo mode · this browser only; reports are not shared';
+      if (pill){ pill.classList.remove('bg-green-50','border-green-200','text-secondary'); pill.classList.add('bg-gray-100','border-gray-300','text-gray-600'); }
+      if (dot){ dot.classList.remove('bg-green-500','animate-pulse'); dot.classList.add('bg-gray-400'); }
+      return;
+    }
+    if (pill){ pill.classList.add('bg-green-50','border-green-200','text-secondary'); pill.classList.remove('bg-gray-100','border-gray-300','text-gray-600'); }
+    if (dot){ dot.classList.add('bg-green-500','animate-pulse'); dot.classList.remove('bg-gray-400'); }
+    el.textContent = reportCount > 0
+      ? `Connected · ${reportCount} rider reports today`
+      : `Connected · be the first to report today`;
+  }
+
+  document.getElementById('heroReportBtn').addEventListener('click', ()=>{
+    document.getElementById('coachGrid').scrollIntoView({ behavior:'smooth', block:'center' });
+  });
+
+  function renderNextStations(){
+    const wrap = document.getElementById('nextStations');
+    wrap.innerHTML = stations.slice(0,3).map((s,i)=>`
+      <div class="station-item flex items-center justify-between p-2 hover:bg-gray-50 hover:shadow-sm rounded-lg">
+        <div>
+          <p class="font-medium text-gray-900 text-sm">${s.name}</p>
+          <p class="text-xs text-gray-500">Platform ${i+1}</p>
+        </div>
+        <p class="text-sm text-gray-600 ${i===0?'pulse':''}">${s.eta}</p>
+      </div>`).join('');
+  }
+
+  // ---- Train marker movement along the mini map ----
+  // This is an illustrative route-position animation, not a live NMRC train feed.
+  let lockedToUser = false;
+  function moveTrain(){
+    const marker = document.getElementById('trainMarker');
+    const pct = (currentStationIdx / (stations.length-1)) * 100;
+    marker.style.left = pct + '%';
+    if (!lockedToUser){
+      document.getElementById('currentStation').textContent = stations[currentStationIdx].name;
+    }
+    document.getElementById('etaText').textContent = `Next train · ${stations[(currentStationIdx+1)%stations.length].eta}`;
+    if (document.getElementById('routeStations')) renderRoute();
+  }
+  let autoTrainInterval = setInterval(()=>{
+    currentStationIdx = (currentStationIdx + 1) % stations.length;
+    moveTrain();
+  }, 8000);
+
+  // ---- Silent anonymous device ID (no login, no signup, no UI) ----
+  // Generated once, stored in localStorage, reused forever on this
+  // browser. Purely for tagging reports so spam patterns can be
+  // spotted later — this is NOT strong dedup (clearing storage or
+  // using another device/incognito tab gets a new ID), it just
+  // avoids asking anyone to make an account.
+  function getAnonId(){
+    let id = localStorage.getItem('mf_anon_id');
+    if (!id){
+      id = 'anon_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+      localStorage.setItem('mf_anon_id', id);
+    }
+    return id;
+  }
+
+  // ---- Report cooldown (per coach, per browser) ----
+  const REPORT_COOLDOWN_MS = 5 * 60 * 1000; // 5 min
+  function cooldownKey(stationIdx, coachIdx){ return `mf_lastReport_${stationIdx}_${coachIdx}`; }
+  function msUntilCooldownEnds(stationIdx, coachIdx){
+    const raw = localStorage.getItem(cooldownKey(stationIdx, coachIdx));
+    if (!raw) return 0;
+    const elapsed = Date.now() - parseInt(raw, 10);
+    return Math.max(0, REPORT_COOLDOWN_MS - elapsed);
+  }
+  function markReported(stationIdx, coachIdx){
+    localStorage.setItem(cooldownKey(stationIdx, coachIdx), String(Date.now()));
+  }
+
+  // ---- Modal ----
+  const modalBackdrop = document.getElementById('modalBackdrop');
+  let modalCoachIndex = null;
+  function openModal(i){
+    const remainingMs = msUntilCooldownEnds(activeSelect, i);
+    if (remainingMs > 0){
+      const mins = Math.ceil(remainingMs / 60000);
+      showToast(`You already reported Coach ${i+1} — try again in ${mins} min`);
+      return;
+    }
+    modalCoachIndex = i;
+    const tag = document.getElementById('modalGeoTag');
+    if (userLocation){
+      const { distance } = nearestStation(userLocation.lat, userLocation.lng);
+      if (distance <= VERIFY_RADIUS_M){
+        tag.innerHTML = '<span class="text-secondary">✓ Verified via your location</span>';
+      } else {
+        const km = (distance/1000).toFixed(distance < 1000 ? 0 : 1);
+        showToast(`You're ${km}${distance<1000?'m':'km'} from the platform — too far to report here.`);
+        return; // hard block: known location outside radius
+      }
+    } else {
+      tag.innerHTML = '<span class="text-gray-400">Not location-verified — <button id="modalLocateLink" class="text-primary underline">enable location</button></span>';
+    }
+    document.getElementById('modalCoachNum').textContent = i+1;
+    modalBackdrop.classList.remove('hidden');
+    modalBackdrop.classList.add('flex');
+    const link = document.getElementById('modalLocateLink');
+    if (link) link.addEventListener('click', ()=> locateBtn.click());
+  }
+  function closeModal(){
+    modalBackdrop.classList.add('hidden');
+    modalBackdrop.classList.remove('flex');
+  }
+  document.querySelectorAll('.choice').forEach(btn=>{
+    btn.addEventListener('click', async ()=>{
+      const lvl = btn.dataset.lvl;
+      let verified = false;
+      if (userLocation){
+        const { distance } = nearestStation(userLocation.lat, userLocation.lng);
+        verified = distance <= VERIFY_RADIUS_M;
+      }
+
+      try {
+        if (window.MetroflowDB && window.MetroflowDB.isConfigured){
+          await window.MetroflowDB.submitReport(activeSelect, modalCoachIndex, lvl, verified, getAnonId());
+          // coachState + reportCount update automatically via live listeners
+        } else {
+          coachState[modalCoachIndex] = lvl;
+          // Local demo reports update this browser's coach view only.
+          renderCoaches();
+        }
+        userReports++;
+        if (verified) verifiedReports++;
+        document.getElementById('userReportCount').textContent = userReports;
+        document.getElementById('verifiedCount').textContent = verifiedReports;
+        markReported(activeSelect, modalCoachIndex);
+        closeModal();
+        showToast(`🙌 You helped others by reporting Coach ${modalCoachIndex+1}${verified ? ' · GPS-verified' : ''}!`);
+        pulseReportedTile(modalCoachIndex);
+      } catch (err){
+        console.error('Report submit failed:', err);
+        closeModal();
+        showToast(`Couldn't save your report — check your connection and try again.`);
+      }
+    });
+  });
+  document.getElementById('modalCancel').addEventListener('click', closeModal);
+  modalBackdrop.addEventListener('click', (e)=>{ if(e.target === modalBackdrop) closeModal(); });
+
+  // ---- Tile confirmation pulse (brief checkmark flash on the reported coach) ----
+  function pulseReportedTile(i){
+    const tile = document.querySelector(`.coach[data-i="${i}"]`);
+    if (!tile) return;
+    const badge = document.createElement('div');
+    badge.className = 'absolute inset-0 flex items-center justify-center bg-white/80 rounded-lg fade-in';
+    badge.innerHTML = '<i class="ri-check-line text-3xl text-secondary"></i>';
+    tile.classList.add('relative');
+    tile.appendChild(badge);
+    setTimeout(() => badge.remove(), 900);
+  }
+
+  // ---- Toast ----
+  const toastEl = document.getElementById('toast');
+  let toastTimer;
+  function showToast(msg){
+    toastEl.textContent = msg;
+    toastEl.classList.remove('opacity-0');
+    toastEl.classList.add('opacity-100');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(()=>{
+      toastEl.classList.add('opacity-0');
+      toastEl.classList.remove('opacity-100');
+    }, 2200);
+  }
+
+  // ---- Clock + last-updated ----
+  function tick(){
+    const now = new Date();
+    const t = now.toLocaleTimeString('en-IN');
+    document.getElementById('clock').textContent = t;
+    document.getElementById('lastUpdated').textContent = t;
+  }
+  setInterval(tick, 1000); tick();
+
+  // ---- Schedule table ----
+  function renderSchedule(day){
+    const rows = schedule[day];
+    document.getElementById('scheduleTable').innerHTML = rows.map((r,i)=>`
+      <tr class="${i % 2 === 0 ? '' : 'bg-gray-50/50'} hover:bg-blue-50/50 transition-colors">
+        <td class="px-6 py-3 font-medium text-gray-900">${r.name}</td>
+        <td class="px-6 py-3 text-gray-600">${r.first}</td>
+        <td class="px-6 py-3 text-gray-600">${r.last}</td>
+        <td class="px-6 py-3 text-gray-600">${r.peak}</td>
+        <td class="px-6 py-3 text-gray-600">${r.offpeak}</td>
+      </tr>`).join('');
+  }
+  document.querySelectorAll('.day-toggle').forEach(btn=>{
+    btn.addEventListener('click', ()=>{
+      document.querySelectorAll('.day-toggle').forEach(b=>{
+        b.classList.remove('bg-primary','text-white');
+        b.classList.add('bg-gray-100','text-gray-600');
+      });
+      btn.classList.add('bg-primary','text-white');
+      btn.classList.remove('bg-gray-100','text-gray-600');
+      renderSchedule(btn.dataset.day);
+    });
+  });
+
+  // ---- Route map section ----
+  function renderRoute(){
+    const wrap = document.getElementById('routeStations');
+    wrap.innerHTML = stations.map((s,i)=>`
+      <div class="flex flex-col items-center relative z-10" style="width:${100/stations.length}%">
+        <div class="w-4 h-4 rounded-full border-4 border-white shadow ${i===currentStationIdx ? 'bg-primary' : 'bg-gray-300'}"></div>
+        <p class="mt-3 text-xs sm:text-sm font-medium text-gray-900 text-center">${s.name}</p>
+        <p class="text-xs text-gray-400">${i===currentStationIdx ? 'Now here' : s.eta}</p>
+      </div>`).join('');
+    const marker = document.getElementById('routeTrainMarker');
+    const pct = (currentStationIdx / (stations.length-1)) * 100;
+    marker.style.left = pct + '%';
+    updateLeafletTrain();
+  }
+
+  // ---- Real geographic map (Leaflet) ----
+  let leafletMap = null;
+  let leafletTrainMarker = null;
+  function initLeafletMap(){
+    const el = document.getElementById('leafletMap');
+    if (!el || typeof L === 'undefined') return;
+    leafletMap = L.map('leafletMap', { scrollWheelZoom: false }).setView([stations[2].lat, stations[2].lng], 12);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors',
+      maxZoom: 18
+    }).addTo(leafletMap);
+
+    const latlngs = stations.map(s => [s.lat, s.lng]);
+    L.polyline(latlngs, { color: '#3b82f6', weight: 4, opacity: 0.8 }).addTo(leafletMap);
+
+    stations.forEach((s, i) => {
+      L.circleMarker([s.lat, s.lng], {
+        radius: 7, color: '#fff', weight: 2, fillColor: '#10b981', fillOpacity: 1
+      }).addTo(leafletMap).bindPopup(`<b>${s.name}</b>`);
+    });
+
+    const trainIcon = L.divIcon({
+      className: '',
+      html: '<div style="width:22px;height:22px;background:#3b82f6;border:3px solid white;border-radius:50%;box-shadow:0 2px 6px rgba(0,0,0,0.3);"></div>',
+      iconSize: [22,22], iconAnchor: [11,11]
+    });
+    leafletTrainMarker = L.marker([stations[currentStationIdx].lat, stations[currentStationIdx].lng], { icon: trainIcon }).addTo(leafletMap);
+
+    const bounds = L.latLngBounds(latlngs);
+    leafletMap.fitBounds(bounds, { padding: [30,30] });
+  }
+  function updateLeafletTrain(){
+    if (!leafletTrainMarker) return;
+    const s = stations[currentStationIdx];
+    leafletTrainMarker.setLatLng([s.lat, s.lng]);
+  }
+
+  renderNextStations();
+  renderSchedule('weekday');
+  renderRoute();
+  moveTrain();
+  initLeafletMap();
+
+  // ---- Wire up Firebase once the module script (in <head>) is ready ----
+  function initFirebaseIntegration(){
+    const banner = document.getElementById('firebaseBanner');
+    if (window.MetroflowDB && window.MetroflowDB.isConfigured){
+      banner.classList.add('hidden');
+      window.MetroflowDB.subscribeReportsToday((count)=>{
+        reportCount = count;
+        document.getElementById('reportCount').textContent = reportCount;
+        updateHeroStat();
+      });
+    } else {
+      banner.classList.remove('hidden');
+    }
+    loadStation(activeSelect);
+  }
+  if (window.MetroflowDB){
+    initFirebaseIntegration();
+  } else {
+    window.addEventListener('metroflow-db-ready', initFirebaseIntegration, { once: true });
+  }
+</script>
+</body>
+</html>
